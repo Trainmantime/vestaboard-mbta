@@ -1,0 +1,23 @@
+name: Update Vestaboard
+
+on:
+  schedule:
+    # Every 15 minutes, 09:00-03:59 UTC. That covers 05:00-22:00 Boston time in both
+    # winter and summer; the program itself skips anything outside 05:00-22:00 ET.
+    - cron: "*/15 9-23,0-3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: vestaboard
+  cancel-in-progress: false
+
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Send timetable to the board
+        run: python3 vestaboard_mbta.py
+        env:
+          VESTABOARD_TOKEN: ${{ secrets.VESTABOARD_TOKEN }}
