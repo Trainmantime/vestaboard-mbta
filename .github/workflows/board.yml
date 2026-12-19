@@ -48,6 +48,11 @@ on:
     - cron: "0,1,15,20 23 * * 1,2,3,4,5"
     - cron: "27,45 23 * * 0,6"
   workflow_dispatch:
+    inputs:
+      demo:
+        description: "Show a sample XMAS row on the board (the next scheduled run restores it)"
+        type: boolean
+        default: false
 
 concurrency:
   group: vestaboard
@@ -63,7 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Send timetable to the board
-        run: python3 vestaboard_mbta.py
+        run: python3 vestaboard_mbta.py ${{ inputs.demo && '--demo-xmas' || '' }}
         env:
           VESTABOARD_TOKEN: ${{ secrets.VESTABOARD_TOKEN }}
       - name: Record which locomotive is pulling each train
