@@ -3,15 +3,21 @@
 
 Row layout, 22 cells:
   time(5) tile(1) train(4) tile(1) destination(9) tile(1) delay-or-X(1)
+Delayed 10+ minutes (the tile slides one place left, the name loses a letter):
+  time(5) tile(1) train(4) tile(1) destination(8) tile(1) delay(2)
 
-Tile color (all three tiles in a row): green on time, orange delayed 2+ min,
-red cancelled. Last cell: blank on time, digit 2-9 minutes late, "+" for 10+,
-"X" cancelled.
+Tile color (all tiles in a row): green on time, orange delayed 2+ min, red cancelled.
+Last cell(s): blank on time, 2-9 / 10-99 minutes late, "X" cancelled.
+
+"Today" is the board's day: 04:00 ET to the next 04:00 ET. Trains after
+midnight still belong to the day before; the next day's trains appear only
+once the clock passes 04:00.
 
 Usage:
-  vestaboard_mbta.py --dry    print the board, send nothing
-  vestaboard_mbta.py          send to the board (only between 05:00 and 22:00 ET)
-  vestaboard_mbta.py --force  send even outside those hours
+  vestaboard_mbta.py                  update the board
+  vestaboard_mbta.py --dry            print the board, send nothing
+  vestaboard_mbta.py --dry --at "2026-12-20 00:30"   pretend it is that Boston time
+                                      (live delays are ignored in --at mode)
 
 Token: env VESTABOARD_TOKEN, else /home/davswett/vestaboard.key. Never printed.
 """
@@ -30,7 +36,7 @@ STOP = "place-FR-0132"  # Kendal Green
 ROUTE = "CR-Fitchburg"
 VB = "https://cloud.vestaboard.com/"
 KEY_FILE = "/home/davswett/vestaboard.key"
-OPEN_HOUR, CLOSE_HOUR = 5, 22
+DAY_STARTS_HOUR = 4  # the board's day rolls over at 04:00 ET
 LATE_MIN = 2  # minutes late before a train counts as delayed
 
 CODES = {" ": 0, ":": 50, ".": 56, "+": 46}
@@ -56,12 +62,12 @@ def parse(ts):
     return datetime.fromisoformat(ts) if ts else None
 
 
-def dest_name(headsign):
+def dest_name(headsign, width=9):
     h = (headsign or "").upper().split("/")[0].strip()
     if h == "NORTH STATION":
         h = "N.STATION"
     h = "".join(c for c in h if c in CODES)
-    return h[:9].ljust(9)
+    return h[:width].ljust(width)
 
 
 def train_no(name):
@@ -69,75 +75,97 @@ def train_no(name):
     return n.rjust(4)
 
 
-def fetch_departures(now):
-    today = now.strftime("%Y-%m-%d")
-    min_time = (now - timedelta(minutes=15)).strftime("%H:%M")
-    sched = mbta("/schedules", **{
-        "filter[stop]": STOP, "filter[route]": ROUTE, "filter[date]": today,
-        "filter[min_time]": min_time, "include": "trip", "sort": "departure_time",
-    })
-    pred = mbta("/predictions", **{"filter[stop]": STOP, "filter[route]": ROUTE, "include": "trip"})
+def service_day(now):
+    """Service date (a date) and the instant that service day ends."""
+    start = (now - timedelta(hours=DAY_STARTS_HOUR)).date()
+    end = datetime.combine(start + timedelta(days=1), datetime.min.time(), tzinfo=ET).replace(hour=DAY_STARTS_HOUR)
+    return start, end
 
-    trips = {}
-    for doc in (sched, pred):
-        for t in doc.get("included", []):
-            if t["type"] == "trip":
-                trips[t["id"]] = t["attributes"]
+
+def fetch_departures(now, use_predictions=True):
+    day, day_end = service_day(now)
+    sched = mbta("/schedules", **{
+        "filter[stop]": STOP, "filter[route]": ROUTE, "filter[date]": day.isoformat(),
+        "include": "trip", "sort": "departure_time", "page[limit]": 300,
+    })
+    trips = {t["id"]: t["attributes"] for t in sched.get("included", []) if t["type"] == "trip"}
 
     deps = {}
     for s in sched["data"]:
-        a = s["attributes"]
-        when = parse(a["departure_time"])
+        when = parse(s["attributes"]["departure_time"])
         if when is None:  # train ends here; nobody boards
             continue
         tid = s["relationships"]["trip"]["data"]["id"]
         deps[tid] = {"sched": when, "exp": when, "cancelled": False}
-    for p in pred["data"]:
-        a = p["attributes"]
-        tid = p["relationships"]["trip"]["data"]["id"]
-        when = parse(a["departure_time"]) or parse(a["arrival_time"])
-        cancelled = a["schedule_relationship"] in ("CANCELLED", "SKIPPED")
-        d = deps.get(tid)
-        if d is None:
-            if when is None:
+
+    if use_predictions:
+        pred = mbta("/predictions", **{"filter[stop]": STOP, "filter[route]": ROUTE, "include": "trip"})
+        for t in pred.get("included", []):
+            if t["type"] == "trip":
+                trips.setdefault(t["id"], t["attributes"])
+        for p in pred["data"]:
+            a = p["attributes"]
+            d = deps.get(p["relationships"]["trip"]["data"]["id"])
+            if d is None:  # not part of today's service day (e.g. tomorrow's first train)
                 continue
-            d = deps[tid] = {"sched": when, "exp": when, "cancelled": False}
-        if cancelled:
-            d["cancelled"] = True
-        elif when is not None:
-            d["exp"] = when
+            when = parse(a["departure_time"]) or parse(a["arrival_time"])
+            if a["schedule_relationship"] in ("CANCELLED", "SKIPPED"):
+                d["cancelled"] = True
+            elif when is not None:
+                d["exp"] = when
 
     out = []
     for tid, d in deps.items():
+        if d["sched"] >= day_end:
+            continue
         if d["exp"] < now - timedelta(seconds=30) and not (d["cancelled"] and d["sched"] >= now):
             continue  # already left
         t = trips.get(tid, {})
         late = round((d["exp"] - d["sched"]).total_seconds() / 60)
         out.append({
             "key": d["exp"], "sched": d["sched"], "late": late, "cancelled": d["cancelled"],
-            "train": train_no(t.get("name")), "dest": dest_name(t.get("headsign")),
+            "name": t.get("name"), "headsign": t.get("headsign"),
         })
     out.sort(key=lambda r: r["key"])
     return out[:6]
 
 
 def row_cells(r):
+    late = r["late"]
     if r["cancelled"]:
-        color, tail = "R", "X"
-    elif r["late"] >= LATE_MIN:
-        color, tail = "O", ("+" if r["late"] >= 10 else str(r["late"]))
+        color, tail, wide = "R", "X", False
+    elif late >= LATE_MIN:
+        color, wide = "O", late >= 10
+        tail = str(min(late, 99))
     else:
-        color, tail = "G", " "
+        color, tail, wide = "G", " ", False
     t = TILE[color]
     text_time = r["sched"].strftime("%H:%M")
-    cells = ([CODES[c] for c in text_time] + [t] + [CODES[c] for c in r["train"]] + [t]
-             + [CODES[c] for c in r["dest"]] + [t] + [CODES[tail]])
+    train = train_no(r["name"])
+    if wide:  # 2-digit delay: tile moves left, name loses its last letter
+        dest, tail_cells = dest_name(r["headsign"], 8), [CODES[c] for c in tail]
+        cells = ([CODES[c] for c in text_time] + [t] + [CODES[c] for c in train] + [t]
+                 + [CODES[c] for c in dest] + [t] + tail_cells)
+    else:
+        dest = dest_name(r["headsign"], 9)
+        cells = ([CODES[c] for c in text_time] + [t] + [CODES[c] for c in train] + [t]
+                 + [CODES[c] for c in dest] + [t] + [CODES[tail]])
     assert len(cells) == 22, (len(cells), r)
-    return cells, (text_time, color, r["train"], r["dest"], tail)
+    return cells, (text_time, color, train, dest, tail)
 
 
-def build(now):
-    rows = fetch_departures(now)
+def no_trains_layout():
+    msg = "NO MORE TRAINS TODAY"
+    layout = [[0] * 22 for _ in range(6)]
+    for i, ch in enumerate(msg):
+        layout[2][1 + i] = CODES[ch]
+    return layout
+
+
+def build(now, use_predictions=True):
+    rows = fetch_departures(now, use_predictions)
+    if not rows:
+        return no_trains_layout(), None
     layout, preview = [], []
     for r in rows:
         c, p = row_cells(r)
@@ -150,6 +178,9 @@ def build(now):
 
 
 def show(preview):
+    if preview is None:
+        print("NO MORE TRAINS TODAY")
+        return
     for p in preview:
         if p is None:
             print("(blank)")
@@ -190,18 +221,17 @@ def push(tok, layout):
 
 
 def main():
-    now = datetime.now(ET)
     dry = "--dry" in sys.argv
-    if not dry and "--force" not in sys.argv and not (OPEN_HOUR <= now.hour < CLOSE_HOUR):
-        print(f"{now:%H:%M} ET is outside {OPEN_HOUR:02d}:00-{CLOSE_HOUR:02d}:00, not updating")
-        return 0
-    layout, preview = build(now)
-    print(f"{now:%Y-%m-%d %H:%M} ET")
+    use_predictions = True
+    now = datetime.now(ET)
+    if "--at" in sys.argv:
+        now = datetime.strptime(sys.argv[sys.argv.index("--at") + 1], "%Y-%m-%d %H:%M").replace(tzinfo=ET)
+        use_predictions = False
+        dry = True  # never send a pretend-time board
+    layout, preview = build(now, use_predictions)
+    print(f"{now:%Y-%m-%d %H:%M} ET, service day {service_day(now)[0]}")
     show(preview)
     if dry:
-        return 0
-    if not any(any(r) for r in layout):
-        print("no upcoming trains; leaving the board as is")
         return 0
     tok = token()
     if current_layout(tok) == layout:
