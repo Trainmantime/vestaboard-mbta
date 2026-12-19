@@ -16,6 +16,7 @@ once the clock passes 04:00.
 Usage:
   vestaboard_mbta.py                  update the board
   vestaboard_mbta.py --dry            print the board, send nothing
+  vestaboard_mbta.py --demo-xmas      put a sample XMAS row (first train, hearts) on the board
   vestaboard_mbta.py --dry --at "2026-12-20 00:30"   pretend it is that Boston time
                                       (live delays are ignored in --at mode)
 
@@ -38,6 +39,11 @@ VB = "https://cloud.vestaboard.com/"
 KEY_FILE = "/home/davswett/vestaboard.key"
 DAY_STARTS_HOUR = 4  # the board's day rolls over at 04:00 ET
 LATE_MIN = 2  # minutes late before a train counts as delayed
+# Cab car numbers (what the MBTA feed reports as each train's vehicle) of the two
+# holiday-lit sets: 1060 with cabs 1800 + 1723, and 1029 with cab 1801 (second end not yet known).
+# A train led by any of them shows XMAS in place of its train number.
+# Override for testing: XMAS_CABS="1818,1719" python3 vestaboard_mbta.py --dry
+XMAS_CABS = set(os.environ.get("XMAS_CABS", "1800,1723,1801").replace(" ", "").split(","))
 
 CODES = {" ": 0, ":": 50, ".": 56, "+": 46}
 for i, ch in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ", start=1):
@@ -46,6 +52,7 @@ for i, ch in enumerate("123456789", start=27):
     CODES[ch] = i
 CODES["0"] = 36
 TILE = {"R": 63, "O": 64, "G": 66}
+HEART = 62  # a heart on boards sold since mid-2026; older flagship boards show a degree sign here
 
 
 def get_json(url, headers=None):
@@ -113,6 +120,12 @@ def fetch_departures(now, use_predictions=True):
                 d["cancelled"] = True
             elif when is not None:
                 d["exp"] = when
+        # Which cab car is leading each train right now? (flag the holiday-lit sets)
+        veh = mbta("/vehicles", **{"filter[route]": ROUTE})
+        for v in veh["data"]:
+            tid = (v["relationships"]["trip"]["data"] or {}).get("id")
+            if tid in deps and v["attributes"]["label"] in XMAS_CABS:
+                deps[tid]["xmas"] = True
 
     out = []
     for tid, d in deps.items():
@@ -124,7 +137,7 @@ def fetch_departures(now, use_predictions=True):
         late = round((d["exp"] - d["sched"]).total_seconds() / 60)
         out.append({
             "key": d["exp"], "sched": d["sched"], "late": late, "cancelled": d["cancelled"],
-            "name": t.get("name"), "headsign": t.get("headsign"),
+            "name": t.get("name"), "headsign": t.get("headsign"), "xmas": d.get("xmas", False),
         })
     out.sort(key=lambda r: r["key"])
     return out[:6]
@@ -141,7 +154,7 @@ def row_cells(r):
         color, tail, wide = "G", " ", False
     t = TILE[color]
     text_time = r["sched"].strftime("%H:%M")
-    train = train_no(r["name"])
+    train = "XMAS" if r.get("xmas") else train_no(r["name"])
     if wide:  # 2-digit delay: tile moves left, name loses its last letter
         dest, tail_cells = dest_name(r["headsign"], 8), [CODES[c] for c in tail]
         cells = ([CODES[c] for c in text_time] + [t] + [CODES[c] for c in train] + [t]
@@ -150,6 +163,8 @@ def row_cells(r):
         dest = dest_name(r["headsign"], 9)
         cells = ([CODES[c] for c in text_time] + [t] + [CODES[c] for c in train] + [t]
                  + [CODES[c] for c in dest] + [t] + [CODES[tail]])
+    if r.get("xmas"):  # hearts on either side of XMAS; the last tile still shows the status color
+        cells[5] = cells[10] = HEART
     assert len(cells) == 22, (len(cells), r)
     return cells, (text_time, color, train, dest, tail)
 
@@ -162,10 +177,12 @@ def no_trains_layout():
     return layout
 
 
-def build(now, use_predictions=True):
+def build(now, use_predictions=True, demo_xmas=False):
     rows = fetch_departures(now, use_predictions)
     if not rows:
         return no_trains_layout(), None
+    if demo_xmas:  # show what a lit train looks like; the next normal run restores the board
+        rows[0]["xmas"] = True
     layout, preview = [], []
     for r in rows:
         c, p = row_cells(r)
@@ -228,7 +245,7 @@ def main():
         now = datetime.strptime(sys.argv[sys.argv.index("--at") + 1], "%Y-%m-%d %H:%M").replace(tzinfo=ET)
         use_predictions = False
         dry = True  # never send a pretend-time board
-    layout, preview = build(now, use_predictions)
+    layout, preview = build(now, use_predictions, demo_xmas="--demo-xmas" in sys.argv)
     print(f"{now:%Y-%m-%d %H:%M} ET, service day {service_day(now)[0]}")
     show(preview)
     if dry:
