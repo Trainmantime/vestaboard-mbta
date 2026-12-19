@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Append a snapshot of every Commuter Rail locomotive to log/vehicles.csv.
+"""Append a snapshot of every Commuter Rail train to log/vehicles.csv.
 
-One row per vehicle per run: when, line, locomotive number, train number,
+One row per vehicle per run: when, line, cab car number, train number,
 destination, direction, status, nearest stop, position.
-Used to find out which locomotive pulled which train at a given time.
+The MBTA feed's vehicle label is the CAB CAR number (the car with the driver's cab),
+not the locomotive. Used to find out which cab car led which train at a given time.
 
 Usage: log_vehicles.py [--out path]   (default: log/vehicles.csv next to this file)
 """
@@ -18,7 +19,7 @@ from datetime import datetime, timezone
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "log", "vehicles.csv")
 if "--out" in sys.argv:
     OUT = sys.argv[sys.argv.index("--out") + 1]
-FIELDS = ["logged_utc", "line", "locomotive", "train", "headsign", "direction", "status", "stop_id", "lat", "lon", "revenue", "feed_updated_utc"]
+FIELDS = ["logged_utc", "line", "cab_car", "train", "headsign", "direction", "status", "stop_id", "lat", "lon", "revenue", "feed_updated_utc"]
 
 q = urllib.parse.urlencode({"filter[route_type]": 2, "include": "trip"})
 with urllib.request.urlopen("https://api-v3.mbta.com/vehicles?" + q, timeout=30) as r:
@@ -33,7 +34,7 @@ for v in d["data"]:
     rows.append({
         "logged_utc": now,
         "line": (rel["route"]["data"] or {}).get("id", ""),
-        "locomotive": a["label"],
+        "cab_car": a["label"],
         "train": trip.get("name", ""),
         "headsign": trip.get("headsign", ""),
         "direction": a["direction_id"],
